@@ -4,7 +4,6 @@ const { app, BrowserWindow, ipcMain, dialog, safeStorage, shell } = require("ele
 const nodemailer = require("nodemailer");
 const fs = require("node:fs/promises");
 const { spawn } = require("node:child_process");
-const { readFile, realpath, stat } = require("node:fs/promises");
 const path = require("node:path");
 const os = require("node:os");
 const { fileURLToPath } = require("node:url");
@@ -13,6 +12,7 @@ const SCAN_TIMEOUT_MS = 180_000;
 const MAX_SCAN_BYTES = 150 * 1024 * 1024;
 let scanInProgress = false;
 
+// منع فتح أكثر من نسخة من البرنامج
 const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
   app.quit();
@@ -56,14 +56,14 @@ async function cleanupTempDirectory() {
   } catch {}
 }
 
+// ==================== السكانر واكتشاف الزوايا ====================
+
 function runScannerProcess(options = {}) {
   return new Promise((resolve, reject) => {
     const exePath = getScannerScriptPath();
     const deviceId = typeof options === "string" ? options : (options?.deviceId || "");
     const dpi = options?.dpi || 300;
-    const duplex = options?.duplex !== false ? "duplex" : "simplex";
-
-    const args = ["scan", deviceId, String(dpi), duplex];
+    const args = ["scan", deviceId, String(dpi), "simplex"];
 
     const child = spawn(exePath, args, {
       windowsHide: true,
@@ -94,8 +94,7 @@ function runScannerProcess(options = {}) {
       if (code !== 0) return reject(new Error(stderr.trim() || `Scanner exited with code ${code}.`));
 
       try {
-        const outputPaths = JSON.parse(stdout.trim());
-        resolve(outputPaths);
+        resolve(JSON.parse(stdout.trim()));
       } catch {
         reject(new Error("Invalid output format from scanner."));
       }
@@ -135,11 +134,11 @@ async function scanDocument(options = {}) {
     const reportedPaths = await runScannerProcess(options);
     const tempDir = path.resolve(os.tmpdir(), "smart-scanner");
     await fs.mkdir(tempDir, { recursive: true });
-    const expectedDirectory = await realpath(tempDir);
+    const expectedDirectory = await fs.realpath(tempDir);
 
     const results = [];
     for (const reportedPath of reportedPaths) {
-      const resolvedPath = await realpath(reportedPath);
+      const resolvedPath = await fs.realpath(reportedPath);
       const relativePath = path.relative(expectedDirectory, resolvedPath);
       const ext = path.extname(resolvedPath).toLowerCase();
 
@@ -153,13 +152,13 @@ async function scanDocument(options = {}) {
         throw new Error("Scanner returned file outside temp folder.");
       }
 
-      const fileInfo = await stat(resolvedPath);
+      const fileInfo = await fs.stat(resolvedPath);
       if (!fileInfo.isFile() || fileInfo.size > MAX_SCAN_BYTES) {
         await fs.unlink(resolvedPath).catch(() => {});
         throw new Error("حجم الصورة المسحوبة كبير جداً.");
       }
 
-      const image = await readFile(resolvedPath);
+      const image = await fs.readFile(resolvedPath);
       const mime = ext === ".bmp" ? "image/bmp" : "image/jpeg";
       results.push({
         path: resolvedPath,
@@ -171,58 +170,6 @@ async function scanDocument(options = {}) {
   } finally {
     scanInProgress = false;
   }
-}
-
-async function processImportedImage(dataUrl) {
-  const matches = String(dataUrl || "").match(/^data:([A-Za-z-+\/]+);base64,(.+)$/);
-  if (!matches || matches.length !== 3) throw new Error("Invalid image data");
-  const buffer = Buffer.from(matches[2], "base64");
-
-  const tempDir = path.join(os.tmpdir(), "smart-scanner");
-  await fs.mkdir(tempDir, { recursive: true });
-  const tempInputPath = path.join(tempDir, `input-${Date.now()}.bmp`);
-  await fs.writeFile(tempInputPath, buffer);
-
-  return new Promise((resolve, reject) => {
-    const exePath = getScannerScriptPath();
-    const child = spawn(exePath, ["process", tempInputPath], {
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-
-    let stdout = "";
-    let stderr = "";
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk) => (stdout += chunk));
-    child.stderr.on("data", (chunk) => (stderr += chunk));
-
-    child.once("error", async (err) => {
-      await fs.unlink(tempInputPath).catch(() => {});
-      reject(err);
-    });
-    child.once("close", async (code) => {
-      await fs.unlink(tempInputPath).catch(() => {});
-      if (code !== 0) return reject(new Error(stderr.trim() || `Process exited with code ${code}`));
-      try {
-        const reportedPaths = JSON.parse(stdout.trim());
-        const results = [];
-        for (const reportedPath of reportedPaths) {
-          const ext = path.extname(reportedPath).toLowerCase();
-          const mime = ext === ".bmp" ? "image/bmp" : "image/jpeg";
-          const image = await fs.readFile(reportedPath);
-          results.push({
-            path: reportedPath,
-            dataUrl: `data:${mime};base64,${image.toString("base64")}`,
-          });
-          await fs.unlink(reportedPath).catch(() => {});
-        }
-        resolve(results);
-      } catch {
-        reject(new Error("Invalid output format from processing."));
-      }
-    });
-  });
 }
 
 async function detectImageCorners(dataUrl) {
@@ -257,14 +204,15 @@ async function detectImageCorners(dataUrl) {
       await fs.unlink(tempInputPath).catch(() => {});
       if (code !== 0) return reject(new Error(stderr.trim() || `Process exited with code ${code}`));
       try {
-        const corners = JSON.parse(stdout.trim());
-        resolve(corners);
+        resolve(JSON.parse(stdout.trim()));
       } catch {
         reject(new Error("Invalid corners format from Python."));
       }
     });
   });
 }
+
+// ==================== إعدادات البريد الإلكتروني والجهات ====================
 
 function getMailConfigPath() {
   return path.join(app.getPath("userData"), "mail-config.json");
@@ -284,11 +232,11 @@ async function readMailConfig() {
     } else if (parsed.plainPassword) {
       password = parsed.plainPassword;
     }
-    return { 
-      senderName: parsed.senderName || "", 
-      email: parsed.email || "", 
-      password, 
-      hasPassword: !!password 
+    return {
+      senderName: parsed.senderName || "",
+      email: parsed.email || "",
+      password,
+      hasPassword: !!password,
     };
   } catch {
     return { senderName: "", email: "", password: "", hasPassword: false };
@@ -296,9 +244,9 @@ async function readMailConfig() {
 }
 
 async function writeMailConfig(senderName, email, password) {
-  const data = { 
+  const data = {
     senderName: String(senderName || "").trim(),
-    email: String(email || "").trim() 
+    email: String(email || "").trim(),
   };
   if (safeStorage.isEncryptionAvailable()) {
     data.encryptedPassword = safeStorage.encryptString(String(password || "")).toString("base64");
@@ -346,11 +294,14 @@ function createTransporterForEmail(email, password) {
   });
 }
 
+// ==================== النافذة الرئيسية ====================
+
 function createWindow() {
   const mainWindow = new BrowserWindow({
     width: 1200,
     height: 800,
     autoHideMenuBar: true,
+    icon: path.join(__dirname, "icon.ico"),
     frame: false,
     webPreferences: {
       nodeIntegration: false,
@@ -366,6 +317,8 @@ function createWindow() {
   mainWindow.loadFile("index.html");
 }
 
+// ==================== IPC Handlers ====================
+
 ipcMain.handle("get-scanners", async (event) => {
   assertTrustedSender(event);
   return await getScannersList();
@@ -374,11 +327,6 @@ ipcMain.handle("get-scanners", async (event) => {
 ipcMain.handle("scan-document", async (event, options) => {
   assertTrustedSender(event);
   return scanDocument(options);
-});
-
-ipcMain.handle("process-image", async (event, dataUrl) => {
-  assertTrustedSender(event);
-  return processImportedImage(dataUrl);
 });
 
 ipcMain.handle("detect-corners", async (event, dataUrl) => {
@@ -393,9 +341,9 @@ ipcMain.handle("save-file-dialog", async (event, fileData, defaultName, existing
     return existingPath;
   }
   const { canceled, filePath } = await dialog.showSaveDialog({
-    title: "حفظ المشروع",
-    defaultPath: defaultName || "مشروع_جديد.ssp",
-    filters: [{ name: "Smart Scanner Project", extensions: ["ssp"] }],
+    title: "حفظ المسودة",
+    defaultPath: defaultName || "كتاب_جديد.ssp",
+    filters: [{ name: "Arshif Draft", extensions: ["ssp"] }],
   });
   if (!canceled && filePath) {
     await fs.writeFile(filePath, fileData, "utf-8");
@@ -407,9 +355,9 @@ ipcMain.handle("save-file-dialog", async (event, fileData, defaultName, existing
 ipcMain.handle("open-file-dialog", async (event) => {
   assertTrustedSender(event);
   const { canceled, filePaths } = await dialog.showOpenDialog({
-    title: "فتح مشروع",
+    title: "فتح مسودة",
     properties: ["openFile"],
-    filters: [{ name: "Smart Scanner Project", extensions: ["ssp"] }],
+    filters: [{ name: "Arshif Draft", extensions: ["ssp"] }],
   });
   if (!canceled && filePaths.length > 0) {
     const data = await fs.readFile(filePaths[0], "utf-8");
@@ -438,7 +386,7 @@ ipcMain.handle("mail-save-config", async (event, { senderName, email, password }
   const cleanName = String(senderName || "").trim();
   const cleanEmail = String(email || "").trim();
   const cleanPass = String(password || "").trim().replace(/\s+/g, "");
-  
+
   const oldCfg = await readMailConfig();
   const finalPass = cleanPass || oldCfg.password;
 
@@ -461,7 +409,7 @@ ipcMain.handle("mail-save-recipients", async (event, list) => {
   return await writeRecipients(list);
 });
 
-ipcMain.handle("send-email-direct", async (event, { to, subject, format, fileData, fileName, bodyText }) => {  
+ipcMain.handle("send-email-direct", async (event, payload = {}) => {
   assertTrustedSender(event);
   const cfg = await readMailConfig();
   if (!cfg.email || !cfg.password) {
@@ -469,23 +417,29 @@ ipcMain.handle("send-email-direct", async (event, { to, subject, format, fileDat
   }
 
   const recipients = await readRecipients();
-  const allowed = recipients.find((r) => r.email.toLowerCase() === String(to || "").toLowerCase());
-  if (!allowed) {
-    throw new Error("الجهة المحددة غير موجودة ضمن قائمة الأقسام المحفوظة.");
+  const targetEmails = Array.isArray(payload.toEmails)
+    ? payload.toEmails
+    : [payload.toEmail || payload.to].filter(Boolean);
+
+  const validRecipients = recipients.filter((r) => targetEmails.includes(r.email));
+  if (validRecipients.length === 0) {
+    throw new Error("يرجى اختيار جهة مستلمة واحدة على الأقل من القائمة.");
   }
 
+  const toHeader = validRecipients.map((r) => r.email).join(", ");
+  const namesHeader = validRecipients.map((r) => r.name).join("، ");
   const transporter = createTransporterForEmail(cfg.email, cfg.password);
   const attachments = [];
 
-  if (format === "pdf") {
-    const base64Part = String(fileData || "").split("base64,")[1] || "";
+  if (payload.format === "pdf") {
+    const base64Part = String(payload.fileData || "").split("base64,")[1] || "";
     attachments.push({
-      filename: fileName || `Scanned_${Date.now()}.pdf`,
+      filename: payload.fileName || `Document_${Date.now()}.pdf`,
       content: base64Part,
       encoding: "base64",
     });
-  } else if (Array.isArray(fileData)) {
-    fileData.forEach((imgBase64, index) => {
+  } else if (Array.isArray(payload.fileData)) {
+    payload.fileData.forEach((imgBase64, index) => {
       const base64Part = String(imgBase64 || "").split("base64,")[1] || "";
       attachments.push({
         filename: `page_${index + 1}.jpg`,
@@ -495,13 +449,12 @@ ipcMain.handle("send-email-direct", async (event, { to, subject, format, fileDat
     });
   }
 
-const fromHeader = cfg.senderName 
-    ? `"${cfg.senderName}" <${cfg.email}>` 
-    : cfg.email;
-
+  const fromHeader = cfg.senderName ? `"${cfg.senderName}" <${cfg.email}>` : cfg.email;
   const senderTitle = cfg.senderName || cfg.email;
-
-  const customBody = bodyText || `السلام عليكم،\n\nمرفق لكم المستندات المرسلة إلى (${allowed.name}) من قِبل (${senderTitle}).`;
+  const customBody =
+    payload.bodyText ||
+    payload.customBody ||
+    `السلام عليكم،\n\nمرفق لكم المستندات المرسلة إلى (${namesHeader}) من قِبل (${senderTitle}).`;
 
   const htmlRightToLeft = `
     <div dir="rtl" style="direction: rtl; text-align: right; font-family: Arial, Tahoma, sans-serif; font-size: 15px; line-height: 1.8; color: #1e293b;">
@@ -511,8 +464,8 @@ const fromHeader = cfg.senderName
 
   const info = await transporter.sendMail({
     from: fromHeader,
-    to: allowed.email,
-    subject: subject || `مستندات مرسلة إلى (${allowed.name})`,
+    to: toHeader,
+    subject: payload.subject || `مستندات مرسلة إلى (${namesHeader})`,
     text: customBody,
     html: htmlRightToLeft,
     attachments,
@@ -520,6 +473,96 @@ const fromHeader = cfg.senderName
 
   return info.messageId;
 });
+
+// ==================== نظام الأرشيف الداخلي ====================
+
+const ARCHIVE_DIR = path.join(app.getPath("documents"), "SmartScanner_Archive");
+const ARCHIVE_DB = path.join(ARCHIVE_DIR, "archive.json");
+
+async function ensureArchiveDir() {
+  await fs.mkdir(ARCHIVE_DIR, { recursive: true });
+  try {
+    await fs.access(ARCHIVE_DB);
+  } catch {
+    await fs.writeFile(ARCHIVE_DB, "[]", "utf8");
+  }
+}
+
+ipcMain.handle("archive-list", async (event) => {
+  assertTrustedSender(event);
+  await ensureArchiveDir();
+  try {
+    const raw = await fs.readFile(ARCHIVE_DB, "utf8");
+    return JSON.parse(raw);
+  } catch {
+    return [];
+  }
+});
+
+ipcMain.handle("archive-save", async (event, payload) => {
+  assertTrustedSender(event);
+  await ensureArchiveDir();
+  const { record, pdfBase64, fileName } = payload;
+  const safeName = (fileName || `doc_${Date.now()}.pdf`).replace(/[<>:"/\\|?*]/g, "_");
+  const uniqueName = `${Date.now()}_${safeName}`;
+  const fullPath = path.join(ARCHIVE_DIR, uniqueName);
+
+  if (pdfBase64) {
+    const cleanBase64 = String(pdfBase64).split("base64,")[1] || pdfBase64;
+    await fs.writeFile(fullPath, Buffer.from(cleanBase64, "base64"));
+  }
+
+  let list = [];
+  try {
+    list = JSON.parse(await fs.readFile(ARCHIVE_DB, "utf8"));
+  } catch {}
+
+  const newEntry = {
+    id: Date.now().toString(),
+    title: record.title || "بدون عنوان",
+    docNumber: record.docNumber || "-",
+    docType: record.docType || "صادر",
+    senderDept: record.senderDept || "-",
+    receiverDepts: Array.isArray(record.receiverDepts) ? record.receiverDepts : [record.receiverDept || "-"],
+    docDate: record.docDate || "-",
+    savedDate: new Date().toISOString().split("T")[0],
+    fileName: safeName,
+    pdfPath: fullPath,
+  };
+
+  list.unshift(newEntry);
+  await fs.writeFile(ARCHIVE_DB, JSON.stringify(list, null, 2), "utf8");
+  return newEntry;
+});
+
+ipcMain.handle("archive-read-pdf", async (event, pdfPath) => {
+  assertTrustedSender(event);
+  if (!pdfPath) throw new Error("مسار الملف غير صالح.");
+  const buf = await fs.readFile(pdfPath);
+  return buf.toString("base64");
+});
+
+ipcMain.handle("archive-delete", async (event, docId) => {
+  assertTrustedSender(event);
+  await ensureArchiveDir();
+  let list = [];
+  try {
+    list = JSON.parse(await fs.readFile(ARCHIVE_DB, "utf8"));
+  } catch {
+    return false;
+  }
+
+  const target = list.find((d) => d.id === docId);
+  if (target && target.pdfPath) {
+    await fs.unlink(target.pdfPath).catch(() => {});
+  }
+
+  const updated = list.filter((d) => d.id !== docId);
+  await fs.writeFile(ARCHIVE_DB, JSON.stringify(updated, null, 2), "utf8");
+  return true;
+});
+
+// ==================== دورة حياة التطبيق ====================
 
 app.whenReady().then(async () => {
   await cleanupTempDirectory();

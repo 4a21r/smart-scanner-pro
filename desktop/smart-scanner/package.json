@@ -1,7 +1,7 @@
 {
-  "name": "smart-scanner",
+  "name": "arshif",
   "version": "4.0.0",
-  "description": "Smart Scanner Pro Desktop Application",
+  "description": "Arshif Document & Archive Desktop Application",
   "main": "main.js",
   "scripts": {
     "setup-offline": "node setup-offline.js",
@@ -16,13 +16,12 @@
   "devDependencies": {
     "electron": "^30.0.0",
     "electron-builder": "^24.13.3"
-  
   },
   "build": {
-    "appId": "com.abdulrahman.smartscanner",
-    "productName": "Smart Scanner Pro",
+    "appId": "com.abdulrahman.arshif",
+    "productName": "Arshif",
     "directories": {
-      "buildResources": "assets",
+      "buildResources": ".",
       "output": "dist"
     },
     "files": [
@@ -31,11 +30,13 @@
       "renderer.js",
       "index.html",
       "style.css",
+      "icon.ico",
       "vendor/**/*",
       "package.json"
     ],
     "win": {
-      "target": "nsis"
+      "target": "nsis",
+      "icon": "icon.ico"
     },
     "nsis": {
       "oneClick": false,
